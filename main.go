@@ -51,7 +51,7 @@ func headers(h http.Header) http.Header {
 func newID() string { b:=make([]byte,16); if _,e:=rand.Read(b);e!=nil{panic(e)}; return hex.EncodeToString(b)}
 func (s *relay) mcp(w http.ResponseWriter,r *http.Request){
  if s.oauth!=nil{if !s.oauth.authorized(w,r){return}}else if !authorized(w,r,s.clientKey){return}
- if r.Header.Get("Origin")!=""{http.Error(w,"browser origins not supported",403);return}
+ if origin:=r.Header.Get("Origin");origin!=""&&origin!="https://chatgpt.com"{log.Print("MCP rejected untrusted Origin");http.Error(w,"browser origin not allowed",403);return}
  if r.Method!="POST"&&r.Method!="GET"&&r.Method!="DELETE"{http.Error(w,"method not allowed",405);return}
  select{case s.slots<-struct{}{}:defer func(){<-s.slots}();default:http.Error(w,"relay busy",503);return}
  if r.Method=="GET"{select{case s.streams<-struct{}{}:defer func(){<-s.streams}();default:http.Error(w,"stream limit reached",503);return}}
@@ -168,7 +168,7 @@ const oauthResource = oauthIssuer+"/mcp"
 const oauthRedirect = "https://chatgpt.com/connector/oauth/fcWmA0AH_ImX"
 const oauthClientID = "animan-chatgpt"
 const oauthScope = "roblox.access"
-const metadataPath = "/.well-known/oauth-protected-resource/mcp"
+const metadataPath = "/.well-known/oauth-protected-resource"
 
 type oauthGrant struct {
  expires time.Time
@@ -196,6 +196,7 @@ func oauthJSON(w http.ResponseWriter,status int,v any){
  w.WriteHeader(status);_=json.NewEncoder(w).Encode(v)
 }
 func oauthError(w http.ResponseWriter,status int,code string){
+ log.Printf("OAuth error: status=%d code=%s",status,code)
  oauthJSON(w,status,map[string]string{"error":code})
 }
 func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
@@ -205,13 +206,15 @@ func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
  if approval==""{approval=client}
  o:=&oauthState{clientSecret:client,approvalSecret:approval,pending:make(map[string]oauthGrant),codes:make(map[string]oauthGrant),access:make(map[string]time.Time),refresh:make(map[string]time.Time)}
  metadata:=func(w http.ResponseWriter,r *http.Request){
- if r.Method!="GET"{w.WriteHeader(405);return}
+ log.Printf("OAuth resource metadata: %s",r.Method)
+ if r.Method!="GET"&&r.Method!="HEAD"{w.WriteHeader(405);return}
  oauthJSON(w,200,map[string]any{"resource":oauthResource,"authorization_servers":[]string{oauthIssuer},"scopes_supported":[]string{oauthScope},"bearer_methods_supported":[]string{"header"}})
  }
  mux.HandleFunc(metadataPath,metadata)
- mux.HandleFunc("/.well-known/oauth-protected-resource",metadata)
+ mux.HandleFunc("/.well-known/oauth-protected-resource/mcp",metadata)
  mux.HandleFunc("/.well-known/oauth-authorization-server",func(w http.ResponseWriter,r *http.Request){
- if r.Method!="GET"{w.WriteHeader(405);return}
+ log.Printf("OAuth server metadata: %s",r.Method)
+ if r.Method!="GET"&&r.Method!="HEAD"{w.WriteHeader(405);return}
  oauthJSON(w,200,map[string]any{
  "issuer":oauthIssuer,"authorization_endpoint":oauthIssuer+"/oauth/authorize","token_endpoint":oauthIssuer+"/oauth/token",
  "response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},
@@ -237,9 +240,12 @@ func(o *oauthState) authorized(w http.ResponseWriter,r *http.Request)bool{
  raw:=strings.TrimPrefix(header,"Bearer ")
  if len(raw)==64{
  o.mu.Lock();until,ok:=o.access[tokenHash(raw)];o.mu.Unlock()
- if ok&&time.Now().Before(until){return true}
+ if ok&&time.Now().Before(until){log.Printf("MCP OAuth accepted: %s",r.Method);return true}
  }}
- w.Header().Set("WWW-Authenticate","Bearer resource_metadata=\""+oauthIssuer+metadataPath+"\", scope=\""+oauthScope+"\"")
+ log.Printf("MCP OAuth denied: %s bearer_present=%t",r.Method,header!="")
+ challenge:="Bearer resource_metadata=\""+oauthIssuer+metadataPath+"\", scope=\""+oauthScope+"\""
+ if header!=""{challenge+=", error=\"invalid_token\""}
+ w.Header().Set("WWW-Authenticate",challenge)
  http.Error(w,"OAuth authorization required",401);return false
 }
 func validPKCE(s string)bool{
@@ -253,6 +259,7 @@ func validResource(s string)bool{return s==""||s==oauthResource}
 func validScope(s string)bool{return s==""||strings.TrimSpace(s)==oauthScope}
 var approvePage=template.Must(template.New("approve").Parse("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Roblox Studio</title><main><h1>Authorize ChatGPT</h1><p>This grants the connected client access to read and change your open Roblox Studio project. Only approve if you initiated this connection.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.}}\"><label>OAuth approval secret <input type=\"password\" name=\"approval\" required autocomplete=\"off\"></label> <button type=\"submit\">Authorize</button></form><p>Close this page to cancel.</p></main></html>"))
 func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
+ log.Printf("OAuth authorize: %s",r.Method)
  w.Header().Set("Cache-Control","no-store")
  w.Header().Set("Referrer-Policy","no-referrer")
  w.Header().Set("X-Frame-Options","DENY")
@@ -287,7 +294,7 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  if !constantMatch(r.PostForm.Get("approval"),o.approvalSecret){
  if o.failures==0{o.failUntil=now.Add(time.Minute)}
  o.failures++;o.mu.Unlock()
- http.Error(w,"Approval secret incorrect. Restart the connector authorization flow.",403);return
+ log.Print("OAuth approval denied");http.Error(w,"Approval secret incorrect. Restart the connector authorization flow.",403);return
  }
  if len(o.codes)>=128{o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
  code:=randomToken();p.expires=now.Add(2*time.Minute);p.browser="";o.codes[tokenHash(code)]=p
@@ -299,6 +306,7 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  }
 }
 func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
+ log.Printf("OAuth token endpoint: %s",r.Method)
  if r.Method!="POST"{w.WriteHeader(405);return}
  r.Body=http.MaxBytesReader(w,r.Body,16384)
  if e:=r.ParseForm();e!=nil{oauthError(w,400,"invalid_request");return}
@@ -324,5 +332,6 @@ func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
  access,refresh:=randomToken(),randomToken()
  o.access[tokenHash(access)]=now.Add(time.Hour)
  o.refresh[tokenHash(refresh)]=now.Add(7*24*time.Hour)
+ log.Print("OAuth token issued")
  oauthJSON(w,200,map[string]any{"access_token":access,"token_type":"Bearer","expires_in":3600,"refresh_token":refresh,"scope":oauthScope})
 }

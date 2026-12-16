@@ -27,7 +27,7 @@ type pending struct { job job; frames chan frame; done chan struct{} }
 type relay struct { agentKey,clientKey string; mu sync.Mutex; active map[string]*pending; queue chan *pending; slots chan struct{} }
 func secret(name string) string {
  s:=os.Getenv(name)
- if len(s)<32 {log.Fatalf("%s must contain at least 32 characters",name)}
+ if strings.TrimSpace(s)=="" {log.Fatalf("%s must not be empty",name)}
  return s
 }
 func authorized(w http.ResponseWriter,r *http.Request,key string) bool {

@@ -44,7 +44,19 @@ if (!(Test-Path $bridge)) {
     if ($LASTEXITCODE -ne 0) { throw 'Gateway download failed.' }
     & curl.exe -fsSL --proto '=https' "$release/SHA256SUMS" -o $sums
     if ($LASTEXITCODE -ne 0) { throw 'Gateway checksum download failed.' }
-    $line = Get-Content -LiteralPath $sums | Where-Object { $_ -match ('^[0-9a-fA-F]{64}\s+\*?(?:\./)?' + [regex]::Escape($asset) + '\s*
+    $expected = $null
+    foreach ($line in (Get-Content -LiteralPath $sums)) {
+        $parts = $line.Trim() -split '\s+', 2
+        if ($parts.Count -eq 2 -and $parts[1].TrimStart('*').Replace('./','') -eq $asset) {
+            $expected = $parts[0]
+            break
+        }
+    }
+    if (!$expected -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Gateway SHA256 verification failed.' }
+    New-Item -ItemType Directory -Force -Path $gatewayDir | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $gatewayDir -Force
+    if (!(Test-Path $bridge)) { throw 'Gateway executable missing from the release archive.' }
+}
 if ($ResetToken -and (Test-Path $tokenFile)) { Remove-Item $tokenFile }
 $secret = $null
 if (Test-Path $tokenFile) {

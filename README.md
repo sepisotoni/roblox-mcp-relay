@@ -1,11 +1,11 @@
 # Roblox Studio MCP relay
-A Go reverse HTTP relay for a local Streamable HTTP MCP bridge. The agent makes outbound HTTPS requests, so no public PC port is needed. All MCP and agent routes require separate bearer tokens.
+A Go reverse HTTP relay for a local Streamable HTTP MCP bridge. The agent makes outbound HTTPS requests, so no public PC port is needed. All MCP and agent routes require bearer tokens.
 
 ## Render
 Go runtime, build command: go build -o relay .
 Start command: ./relay server
 Health check: /healthz
-Set AGENT_TOKEN and MCP_TOKEN to different cryptographically random values of at least 32 characters in Render's environment settings. Do not commit credentials.
+Set AGENT_TOKEN and MCP_TOKEN in Render's environment settings. They may use the same value or separate values. Use cryptographically random, nonempty values and do not commit credentials.
 
 ## Windows
 Keep Roblox Studio open and enable its MCP server. Start mcp-bridge on 127.0.0.1:8000. In another PowerShell window, set RELAY_URL to the Render service's HTTPS URL and enter AGENT_TOKEN from the Render dashboard using a secure prompt:

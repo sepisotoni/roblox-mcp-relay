@@ -131,6 +131,7 @@ func agent(){
  }
 }
 func main(){
+ if len(os.Args)==1 && os.Getenv("PORT")!=""{server();return}
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"usage: relay server|agent");os.Exit(2)}
  switch os.Args[1]{case "server":server();case "agent":agent();default:log.Fatal("unknown mode")}
 }

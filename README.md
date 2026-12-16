@@ -7,6 +7,8 @@ Start command: ./relay server
 Health check: /healthz
 Set AGENT_TOKEN and MCP_TOKEN in Render's environment settings. Separate values are strongly recommended; shared values are accepted for compatibility. Use cryptographically random, nonempty values and do not commit credentials.
 
+OAuth also accepts `OAUTH_CLIENT_SECRET` and `OAUTH_APPROVAL_SECRET` in any combination: values may be identical, may match existing tokens, and may be shorter than 32 characters. If only one is set, it is used for both OAuth secrets.
+
 ## Windows
 Keep Roblox Studio open and enable its MCP server. Start mcp-bridge on 127.0.0.1:8000. In another PowerShell window, clone the repository (or run git pull inside your existing clone). Both server and agent must use the updated acknowledgment protocol. Older binaries are incompatible. Enter AGENT_TOKEN from the Render dashboard using a secure prompt:
 ```powershell

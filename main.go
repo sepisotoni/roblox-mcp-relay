@@ -201,9 +201,8 @@ func oauthError(w http.ResponseWriter,status int,code string){
 func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
  client,approval:=os.Getenv("OAUTH_CLIENT_SECRET"),os.Getenv("OAUTH_APPROVAL_SECRET")
  if client==""&&approval==""{log.Print("OAuth not configured; legacy MCP bearer authentication active");return nil}
- if len(client)<32||len(approval)<32||client==approval||client==agent||approval==agent||client==legacy||approval==legacy{
- log.Fatal("OAuth requires two distinct random secrets of at least 32 characters, separate from existing tokens")
- }
+ if client==""{client=approval}
+ if approval==""{approval=client}
  o:=&oauthState{clientSecret:client,approvalSecret:approval,pending:make(map[string]oauthGrant),codes:make(map[string]oauthGrant),access:make(map[string]time.Time),refresh:make(map[string]time.Time)}
  metadata:=func(w http.ResponseWriter,r *http.Request){
  if r.Method!="GET"{w.WriteHeader(405);return}

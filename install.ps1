@@ -12,6 +12,11 @@ $tokenFile = Join-Path $root 'agent-token.dpapi'
 $roblox = Join-Path $env:LOCALAPPDATA 'Roblox'
 New-Item -ItemType Directory -Force -Path $root,$src | Out-Null
 if (!(Test-Path $agent) -or !(Test-Path $marker) -or (Get-Content $marker -Raw).Trim() -ne $revision -or !(Test-Path $bridge)) {
+    if (!(Get-Command go.exe -ErrorAction SilentlyContinue)) {
+        $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+        $goBin = Join-Path $env:ProgramFiles 'Go\bin'
+        if (Test-Path (Join-Path $goBin 'go.exe')) { $env:Path += ';' + $goBin }
+    }
     if (!(Get-Command go.exe -ErrorAction SilentlyContinue)) { throw 'Go is required: https://go.dev/dl/' }
     foreach ($name in @('go.mod','main.go')) {
         & curl.exe -fsSL --proto '=https' "$base/$name" -o (Join-Path $src $name)
@@ -34,13 +39,24 @@ if (!(Test-Path $agent) -or !(Test-Path $marker) -or (Get-Content $marker -Raw).
 }
 if (!(Test-Path (Join-Path $roblox 'mcp.bat'))) { throw 'Roblox MCP not found. Enable Studio as MCP server in Roblox Studio first.' }
 if ($ResetToken -and (Test-Path $tokenFile)) { Remove-Item $tokenFile }
-if (!(Test-Path $tokenFile)) {
+$secret = $null
+if (Test-Path $tokenFile) {
+    try {
+        $encrypted = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
+        $secret = ConvertTo-SecureString -String $encrypted -ErrorAction Stop
+        if ($secret.Length -eq 0) { $secret = $null }
+    } catch {
+        Write-Warning 'Saved token could not be decrypted. Please enter it again.'
+        $secret = $null
+    }
+}
+if ($null -eq $secret) {
     $secret = Read-Host 'Enter the AGENT_TOKEN configured on Render' -AsSecureString
     if ($secret.Length -eq 0) { throw 'Token cannot be empty.' }
-    $secret | ConvertFrom-SecureString | Set-Content $tokenFile
+    $encrypted = ConvertFrom-SecureString -SecureString $secret
+    Set-Content -LiteralPath $tokenFile -Value $encrypted -Encoding Ascii -NoNewline
 }
 if ($InstallOnly) { Write-Host "Installed in $root"; return }
-$secret = Get-Content $tokenFile -Raw | ConvertTo-SecureString
 $env:AGENT_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
 $env:RELAY_URL = 'https://roblox-mcp-relay.onrender.com'
 $env:LOCAL_MCP_URL = 'http://127.0.0.1:8000/mcp'

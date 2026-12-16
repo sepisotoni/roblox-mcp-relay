@@ -166,13 +166,14 @@ func main(){
 const oauthIssuer = "https://roblox-mcp-relay.onrender.com"
 const oauthResource = oauthIssuer+"/mcp"
 const oauthRedirect = "https://chatgpt.com/connector/oauth/fcWmA0AH_ImX"
+const stableOAuthRedirect = "https://chatgpt.com/connector_platform_oauth_redirect"
 const oauthClientID = "animan-chatgpt"
 const oauthScope = "roblox.access"
 const metadataPath = "/.well-known/oauth-protected-resource"
 
 type oauthGrant struct {
  expires time.Time
- state, challenge, browser string
+ state, challenge, browser, redirect string
 }
 type oauthState struct {
  mu sync.Mutex
@@ -216,9 +217,9 @@ func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
  log.Printf("OAuth server metadata: %s",r.Method)
  if r.Method!="GET"&&r.Method!="HEAD"{w.WriteHeader(405);return}
  oauthJSON(w,200,map[string]any{
- "issuer":oauthIssuer,"authorization_endpoint":oauthIssuer+"/oauth/authorize","token_endpoint":oauthIssuer+"/oauth/token",
+ "issuer":oauthIssuer,"authorization_response_iss_parameter_supported":true,"authorization_endpoint":oauthIssuer+"/oauth/authorize","token_endpoint":oauthIssuer+"/oauth/token",
  "response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},
- "code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_post"},
+ "code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_post","client_secret_basic"},
  "scopes_supported":[]string{oauthScope},
  })
  })
@@ -255,9 +256,16 @@ func validPKCE(s string)bool{
  }
  return true
 }
+func validRedirect(s string)bool{return s==oauthRedirect||s==stableOAuthRedirect}
+func oauthCallback(w http.ResponseWriter,r *http.Request,redirect,state,code,problem string){
+ if !validRedirect(redirect){oauthError(w,400,"invalid_request");return}
+ dest,_:=url.Parse(redirect);q:=dest.Query();q.Set("iss",oauthIssuer);q.Set("state",state)
+ if problem!=""{q.Set("error",problem)}else{q.Set("code",code)}
+ dest.RawQuery=q.Encode();http.Redirect(w,r,dest.String(),http.StatusSeeOther)
+}
 func validResource(s string)bool{return s==""||s==oauthResource}
 func validScope(s string)bool{return s==""||strings.TrimSpace(s)==oauthScope}
-var approvePage=template.Must(template.New("approve").Parse("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Roblox Studio</title><main><h1>Authorize ChatGPT</h1><p>This grants the connected client access to read and change your open Roblox Studio project. Only approve if you initiated this connection.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.}}\"><label>OAuth approval secret <input type=\"password\" name=\"approval\" required autocomplete=\"off\"></label> <button type=\"submit\">Authorize</button></form><p>Close this page to cancel.</p></main></html>"))
+var approvePage=template.Must(template.New("approve").Parse("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Roblox Studio</title><main><h1>Authorize ChatGPT</h1><p>This grants the connected client access to read and change your open Roblox Studio project. Only approve if you initiated this connection.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.}}\"><label>OAuth approval secret <input type=\"password\" name=\"approval\" required autocomplete=\"off\"></label> <button type=\"submit\" name=\"decision\" value=\"allow\">Authorize</button> <button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Cancel</button></form><p>Close this page to cancel.</p></main></html>"))
 func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  log.Printf("OAuth authorize: %s",r.Method)
  w.Header().Set("Cache-Control","no-store")
@@ -271,13 +279,19 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  q:=r.URL.Query()
  challenge:=q.Get("code_challenge")
  decoded,e:=base64.RawURLEncoding.DecodeString(challenge)
- if len(r.URL.RawQuery)>8192||q.Get("client_id")!=oauthClientID||q.Get("redirect_uri")!=oauthRedirect||q.Get("response_type")!="code"||q.Get("code_challenge_method")!="S256"||e!=nil||len(decoded)!=32||len(challenge)!=43||!validResource(q.Get("resource"))||!validScope(q.Get("scope"))||len(q.Get("state"))==0||len(q.Get("state"))>1024{
- oauthError(w,400,"invalid_request");return
+ if len(r.URL.RawQuery)>8192||q.Get("client_id")!=oauthClientID||!validRedirect(q.Get("redirect_uri")){
+ log.Print("OAuth authorize rejected: invalid client or redirect");oauthError(w,400,"invalid_request");return
  }
+ redirect,state:=q.Get("redirect_uri"),q.Get("state")
+ if len(state)==0||len(state)>1024{oauthError(w,400,"invalid_request");return}
+ if q.Get("response_type")!="code"{oauthCallback(w,r,redirect,state,"","unsupported_response_type");return}
+ if q.Get("code_challenge_method")!="S256"||e!=nil||len(decoded)!=32||len(challenge)!=43{log.Print("OAuth authorize rejected: PKCE");oauthCallback(w,r,redirect,state,"","invalid_request");return}
+ if !validResource(q.Get("resource")){log.Print("OAuth authorize rejected: resource");oauthCallback(w,r,redirect,state,"","invalid_target");return}
+ if !validScope(q.Get("scope")){log.Print("OAuth authorize rejected: scope");oauthCallback(w,r,redirect,state,"","invalid_scope");return}
  txn,browser:=randomToken(),randomToken()
  o.mu.Lock();o.prune(now)
- if len(o.pending)>=128{o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
- o.pending[tokenHash(txn)]=oauthGrant{expires:now.Add(5*time.Minute),state:q.Get("state"),challenge:challenge,browser:tokenHash(browser)}
+ if len(o.pending)>=128{o.mu.Unlock();oauthCallback(w,r,redirect,state,"","temporarily_unavailable");return}
+ o.pending[tokenHash(txn)]=oauthGrant{expires:now.Add(5*time.Minute),state:state,challenge:challenge,browser:tokenHash(browser),redirect:redirect}
  o.mu.Unlock()
  http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:browser,Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:300})
  w.Header().Set("Content-Type","text/html; charset=utf-8");_=approvePage.Execute(w,txn)
@@ -290,18 +304,19 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  p,ok:=o.pending[txn]
  if !ok||!constantMatch(p.browser,tokenHash(cookie.Value)){o.mu.Unlock();oauthError(w,400,"invalid_request");return}
  delete(o.pending,txn)
- if o.failures>=10&&now.Before(o.failUntil){o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
+ if r.PostForm.Get("decision")=="deny"{o.mu.Unlock();oauthCallback(w,r,p.redirect,p.state,"","access_denied");return}
+ if o.failures>=10&&now.Before(o.failUntil){o.mu.Unlock();oauthCallback(w,r,p.redirect,p.state,"","temporarily_unavailable");return}
  if !constantMatch(r.PostForm.Get("approval"),o.approvalSecret){
  if o.failures==0{o.failUntil=now.Add(time.Minute)}
  o.failures++;o.mu.Unlock()
- log.Print("OAuth approval denied");http.Error(w,"Approval secret incorrect. Restart the connector authorization flow.",403);return
+ log.Print("OAuth approval denied");oauthCallback(w,r,p.redirect,p.state,"","access_denied");return
  }
- if len(o.codes)>=128{o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
+ if len(o.codes)>=128{o.mu.Unlock();oauthCallback(w,r,p.redirect,p.state,"","temporarily_unavailable");return}
  code:=randomToken();p.expires=now.Add(2*time.Minute);p.browser="";o.codes[tokenHash(code)]=p
  o.mu.Unlock()
  http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:"",Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:-1})
- dest,_:=url.Parse(oauthRedirect);q:=dest.Query();q.Set("code",code);q.Set("state",p.state);dest.RawQuery=q.Encode()
- http.Redirect(w,r,dest.String(),http.StatusSeeOther)
+ log.Print("OAuth approval granted; redirecting to client")
+ oauthCallback(w,r,p.redirect,p.state,code,"")
  default:w.WriteHeader(405)
  }
 }
@@ -311,7 +326,15 @@ func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
  r.Body=http.MaxBytesReader(w,r.Body,16384)
  if e:=r.ParseForm();e!=nil{oauthError(w,400,"invalid_request");return}
  q:=r.PostForm
- if !constantMatch(q.Get("client_id"),oauthClientID)||!constantMatch(q.Get("client_secret"),o.clientSecret){oauthError(w,401,"invalid_client");return}
+ id,clientSecret:=q.Get("client_id"),q.Get("client_secret")
+ if r.Header.Get("Authorization")!=""{
+ rawID,rawSecret,ok:=r.BasicAuth()
+ if !ok||q.Get("client_secret")!=""{oauthError(w,401,"invalid_client");return}
+ decodedID,e1:=url.QueryUnescape(rawID);decodedSecret,e2:=url.QueryUnescape(rawSecret)
+ if e1!=nil||e2!=nil||(id!=""&&id!=decodedID){oauthError(w,401,"invalid_client");return}
+ id,clientSecret=decodedID,decodedSecret
+ }
+ if !constantMatch(id,oauthClientID)||!constantMatch(clientSecret,o.clientSecret){oauthError(w,401,"invalid_client");return}
  if !validResource(q.Get("resource")){oauthError(w,400,"invalid_target");return}
  if !validScope(q.Get("scope")){oauthError(w,400,"invalid_scope");return}
  now:=time.Now()
@@ -321,7 +344,7 @@ func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
  case "authorization_code":
  key:=tokenHash(q.Get("code"));p,ok:=o.codes[key]
  verifier:=q.Get("code_verifier");sum:=sha256.Sum256([]byte(verifier))
- if !ok||q.Get("redirect_uri")!=oauthRedirect||!validPKCE(verifier)||!constantMatch(base64.RawURLEncoding.EncodeToString(sum[:]),p.challenge){oauthError(w,400,"invalid_grant");return}
+ if !ok||q.Get("redirect_uri")!=p.redirect||!validPKCE(verifier)||!constantMatch(base64.RawURLEncoding.EncodeToString(sum[:]),p.challenge){oauthError(w,400,"invalid_grant");return}
  delete(o.codes,key)
  case "refresh_token":
  key:=tokenHash(q.Get("refresh_token"))

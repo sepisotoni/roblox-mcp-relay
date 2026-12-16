@@ -56,21 +56,25 @@ func (s *relay) mcp(w http.ResponseWriter,r *http.Request){
  select{case s.slots<-struct{}{}:defer func(){<-s.slots}();default:http.Error(w,"relay busy",503);return}
  if r.Method=="GET"{select{case s.streams<-struct{}{}:defer func(){<-s.streams}();default:http.Error(w,"stream limit reached",503);return}}
  body,e:=io.ReadAll(http.MaxBytesReader(w,r.Body,maxBody)); if e!=nil{var tooLarge *http.MaxBytesError;if errors.As(e,&tooLarge){http.Error(w,"oversized request",413)}else{http.Error(w,"request body read failed",400)};return}
+ rpcMethod:="unknown"
+ if r.Method=="POST"{var envelope struct{Method string};if json.Unmarshal(body,&envelope)==nil{switch envelope.Method{case "initialize","notifications/initialized","tools/list","tools/call","ping","resources/list","resources/templates/list","prompts/list":rpcMethod=envelope.Method;default:rpcMethod="other"}}}else{rpcMethod=r.Method}
+ log.Printf("MCP authenticated request: %s session_present=%t",rpcMethod,r.Header.Get("Mcp-Session-Id")!="")
  p:=&pending{job:job{newID(),r.Method,r.URL.RawQuery,headers(r.Header),body},frames:make(chan frame,8),done:make(chan struct{}),alive:make(chan struct{},1),claimed:make(chan struct{}),handoffFailed:make(chan struct{},1)}
  s.mu.Lock();s.active[p.job.ID]=p;s.mu.Unlock()
  defer func(){close(p.done);s.mu.Lock();delete(s.active,p.job.ID);s.mu.Unlock()}()
  wait:=time.NewTimer(12*time.Second);defer wait.Stop()
- select{case s.queue<-p:case <-wait.C:http.Error(w,"agent unavailable",503);return;case <-r.Context().Done():return}
+ select{case s.queue<-p:case <-wait.C:log.Printf("MCP %s failed: agent unavailable",rpcMethod);http.Error(w,"agent unavailable",503);return;case <-r.Context().Done():return}
  ack:=time.NewTimer(75*time.Second);defer ack.Stop()
- select{case <-p.claimed:case <-p.handoffFailed:http.Error(w,"agent handoff failed",502);return;case <-ack.C:http.Error(w,"agent did not acknowledge job",504);return;case <-r.Context().Done():return}
+ select{case <-p.claimed:case <-p.handoffFailed:log.Printf("MCP %s failed: agent handoff",rpcMethod);http.Error(w,"agent handoff failed",502);return;case <-ack.C:log.Printf("MCP %s failed: agent acknowledgment timeout",rpcMethod);http.Error(w,"agent did not acknowledge job",504);return;case <-r.Context().Done():return}
  first:=time.NewTimer(110*time.Second);defer first.Stop()
  idle:=time.NewTimer(heartbeatTimeout);defer idle.Stop()
  resetIdle:=func(){if !idle.Stop(){select{case <-idle.C:default:}};idle.Reset(heartbeatTimeout)}
  var f frame
  waiting:
  for{select{case f=<-p.frames:resetIdle();break waiting;case <-p.alive:resetIdle();case <-idle.C:http.Error(w,"agent heartbeat lost",504);return;case <-first.C:http.Error(w,"agent response timeout",504);return;case <-r.Context().Done():return}}
- if f.Abort{http.Error(w,"upstream aborted",502);return}
+ if f.Abort{log.Printf("MCP %s failed: upstream aborted",rpcMethod);http.Error(w,"upstream aborted",502);return}
  if f.Status<200||f.Status>599{http.Error(w,"invalid upstream response",502);return}
+ log.Printf("MCP %s upstream HTTP %d session_present=%t",rpcMethod,f.Status,f.Header.Get("Mcp-Session-Id")!="")
  for k,vs:=range headers(f.Header){for _,v:=range vs{w.Header().Add(k,v)}}
  rc:=http.NewResponseController(w)
  _=rc.SetWriteDeadline(time.Now().Add(20*time.Second))

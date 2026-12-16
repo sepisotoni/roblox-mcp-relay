@@ -105,7 +105,6 @@ func (s *relay) reply(w http.ResponseWriter,r *http.Request){
 }
 func server(){
  s:=&relay{agentKey:secret("AGENT_TOKEN"),clientKey:secret("MCP_TOKEN"),active:make(map[string]*pending),queue:make(chan *pending),slots:make(chan struct{},32),streams:make(chan struct{},maxStreams)}
- if s.agentKey==s.clientKey{log.Fatal("tokens must differ")}
  mux:=http.NewServeMux()
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){w.Write([]byte("ok"))})
  mux.HandleFunc("/mcp",s.mcp);mux.HandleFunc("/agent/poll",s.poll);mux.HandleFunc("/agent/reply/",s.reply)

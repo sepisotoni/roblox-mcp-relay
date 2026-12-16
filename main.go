@@ -4,12 +4,15 @@ import (
  "bytes"
  "context"
  "crypto/rand"
+ "crypto/sha256"
  "crypto/subtle"
  "encoding/hex"
+ "encoding/base64"
  "encoding/json"
  "errors"
  "fmt"
  "io"
+ "html/template"
  "log"
  "net/http"
  "net/url"
@@ -27,7 +30,7 @@ const maxStreams=8
 type job struct { ID, Method, Query string; Header http.Header; Body []byte }
 type frame struct { Status int; Header http.Header; Data []byte; End, Abort bool }
 type pending struct { job job; frames chan frame; done, alive, claimed, handoffFailed chan struct{}; claimOnce sync.Once }
-type relay struct { agentKey,clientKey string; mu sync.Mutex; active map[string]*pending; queue chan *pending; slots, streams chan struct{} }
+type relay struct { agentKey,clientKey string; mu sync.Mutex; active map[string]*pending; queue chan *pending; slots, streams chan struct{}; oauth *oauthState }
 func secret(name string) string {
  s:=os.Getenv(name)
  if strings.TrimSpace(s)=="" {log.Fatalf("%s must not be empty",name)}
@@ -47,7 +50,7 @@ func headers(h http.Header) http.Header {
 }
 func newID() string { b:=make([]byte,16); if _,e:=rand.Read(b);e!=nil{panic(e)}; return hex.EncodeToString(b)}
 func (s *relay) mcp(w http.ResponseWriter,r *http.Request){
- if !authorized(w,r,s.clientKey){return}
+ if s.oauth!=nil{if !s.oauth.authorized(w,r){return}}else if !authorized(w,r,s.clientKey){return}
  if r.Header.Get("Origin")!=""{http.Error(w,"browser origins not supported",403);return}
  if r.Method!="POST"&&r.Method!="GET"&&r.Method!="DELETE"{http.Error(w,"method not allowed",405);return}
  select{case s.slots<-struct{}{}:defer func(){<-s.slots}();default:http.Error(w,"relay busy",503);return}
@@ -106,6 +109,7 @@ func (s *relay) reply(w http.ResponseWriter,r *http.Request){
 func server(){
  s:=&relay{agentKey:secret("AGENT_TOKEN"),clientKey:secret("MCP_TOKEN"),active:make(map[string]*pending),queue:make(chan *pending),slots:make(chan struct{},32),streams:make(chan struct{},maxStreams)}
  mux:=http.NewServeMux()
+ s.oauth=configureOAuth(mux,s.agentKey,s.clientKey)
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){w.Write([]byte("ok"))})
  mux.HandleFunc("/mcp",s.mcp);mux.HandleFunc("/agent/poll",s.poll);mux.HandleFunc("/agent/reply/",s.reply)
  port:=os.Getenv("PORT");if port==""{port="8001"}
@@ -154,4 +158,172 @@ func main(){
  if len(os.Args)==1 && os.Getenv("PORT")!=""{server();return}
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"usage: relay server|agent");os.Exit(2)}
  switch os.Args[1]{case "server":server();case "agent":agent();default:log.Fatal("unknown mode")}
+}
+
+
+// Single-owner OAuth authorization server. Secrets are configured out of band.
+// Access, refresh, authorization-code and approval state are process-local.
+const oauthIssuer = "https://roblox-mcp-relay.onrender.com"
+const oauthResource = oauthIssuer+"/mcp"
+const oauthRedirect = "https://chatgpt.com/connector/oauth/fcWmA0AH_ImX"
+const oauthClientID = "animan-chatgpt"
+const oauthScope = "roblox.access"
+const metadataPath = "/.well-known/oauth-protected-resource/mcp"
+
+type oauthGrant struct {
+ expires time.Time
+ state, challenge, browser string
+}
+type oauthState struct {
+ mu sync.Mutex
+ clientSecret, approvalSecret string
+ pending, codes map[string]oauthGrant
+ access, refresh map[string]time.Time
+ failUntil time.Time
+ failures int
+}
+func constantMatch(a,b string)bool{
+ x,y:=sha256.Sum256([]byte(a)),sha256.Sum256([]byte(b))
+ return subtle.ConstantTimeCompare(x[:],y[:])==1
+}
+func tokenHash(s string)string{h:=sha256.Sum256([]byte(s));return hex.EncodeToString(h[:])}
+func randomToken()string{return newID()+newID()}
+func oauthJSON(w http.ResponseWriter,status int,v any){
+ w.Header().Set("Content-Type","application/json")
+ w.Header().Set("Cache-Control","no-store")
+ w.Header().Set("Pragma","no-cache")
+ w.Header().Set("X-Content-Type-Options","nosniff")
+ w.WriteHeader(status);_=json.NewEncoder(w).Encode(v)
+}
+func oauthError(w http.ResponseWriter,status int,code string){
+ oauthJSON(w,status,map[string]string{"error":code})
+}
+func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
+ client,approval:=os.Getenv("OAUTH_CLIENT_SECRET"),os.Getenv("OAUTH_APPROVAL_SECRET")
+ if client==""&&approval==""{log.Print("OAuth not configured; legacy MCP bearer authentication active");return nil}
+ if len(client)<32||len(approval)<32||client==approval||client==agent||approval==agent||client==legacy||approval==legacy{
+ log.Fatal("OAuth requires two distinct random secrets of at least 32 characters, separate from existing tokens")
+ }
+ o:=&oauthState{clientSecret:client,approvalSecret:approval,pending:make(map[string]oauthGrant),codes:make(map[string]oauthGrant),access:make(map[string]time.Time),refresh:make(map[string]time.Time)}
+ metadata:=func(w http.ResponseWriter,r *http.Request){
+ if r.Method!="GET"{w.WriteHeader(405);return}
+ oauthJSON(w,200,map[string]any{"resource":oauthResource,"authorization_servers":[]string{oauthIssuer},"scopes_supported":[]string{oauthScope},"bearer_methods_supported":[]string{"header"}})
+ }
+ mux.HandleFunc(metadataPath,metadata)
+ mux.HandleFunc("/.well-known/oauth-protected-resource",metadata)
+ mux.HandleFunc("/.well-known/oauth-authorization-server",func(w http.ResponseWriter,r *http.Request){
+ if r.Method!="GET"{w.WriteHeader(405);return}
+ oauthJSON(w,200,map[string]any{
+ "issuer":oauthIssuer,"authorization_endpoint":oauthIssuer+"/oauth/authorize","token_endpoint":oauthIssuer+"/oauth/token",
+ "response_types_supported":[]string{"code"},"grant_types_supported":[]string{"authorization_code","refresh_token"},
+ "code_challenge_methods_supported":[]string{"S256"},"token_endpoint_auth_methods_supported":[]string{"client_secret_post"},
+ "scopes_supported":[]string{oauthScope},
+ })
+ })
+ mux.HandleFunc("/oauth/authorize",o.authorize)
+ mux.HandleFunc("/oauth/token",o.token)
+ log.Print("OAuth enabled; legacy MCP bearer authentication disabled")
+ return o
+}
+func(o *oauthState) prune(now time.Time){
+ for k,v:=range o.pending{if !now.Before(v.expires){delete(o.pending,k)}}
+ for k,v:=range o.codes{if !now.Before(v.expires){delete(o.codes,k)}}
+ for k,v:=range o.access{if !now.Before(v){delete(o.access,k)}}
+ for k,v:=range o.refresh{if !now.Before(v){delete(o.refresh,k)}}
+ if !now.Before(o.failUntil){o.failures=0}
+}
+func(o *oauthState) authorized(w http.ResponseWriter,r *http.Request)bool{
+ header:=r.Header.Get("Authorization")
+ if strings.HasPrefix(header,"Bearer "){
+ raw:=strings.TrimPrefix(header,"Bearer ")
+ if len(raw)==64{
+ o.mu.Lock();until,ok:=o.access[tokenHash(raw)];o.mu.Unlock()
+ if ok&&time.Now().Before(until){return true}
+ }}
+ w.Header().Set("WWW-Authenticate","Bearer resource_metadata=\""+oauthIssuer+metadataPath+"\", scope=\""+oauthScope+"\"")
+ http.Error(w,"OAuth authorization required",401);return false
+}
+func validPKCE(s string)bool{
+ if len(s)<43||len(s)>128{return false}
+ for _,ch:=range s{
+ if !(ch>='a'&&ch<='z'||ch>='A'&&ch<='Z'||ch>='0'&&ch<='9'||strings.ContainsRune("-._~",ch)){return false}
+ }
+ return true
+}
+func validResource(s string)bool{return s==""||s==oauthResource}
+func validScope(s string)bool{return s==""||strings.TrimSpace(s)==oauthScope}
+var approvePage=template.Must(template.New("approve").Parse("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Roblox Studio</title><main><h1>Authorize ChatGPT</h1><p>This grants the connected client access to read and change your open Roblox Studio project. Only approve if you initiated this connection.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.}}\"><label>OAuth approval secret <input type=\"password\" name=\"approval\" required autocomplete=\"off\"></label> <button type=\"submit\">Authorize</button></form><p>Close this page to cancel.</p></main></html>"))
+func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
+ w.Header().Set("Cache-Control","no-store")
+ w.Header().Set("Referrer-Policy","no-referrer")
+ w.Header().Set("X-Frame-Options","DENY")
+ w.Header().Set("Content-Security-Policy","default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+ w.Header().Set("X-Content-Type-Options","nosniff")
+ now:=time.Now()
+ switch r.Method{
+ case "GET":
+ q:=r.URL.Query()
+ challenge:=q.Get("code_challenge")
+ decoded,e:=base64.RawURLEncoding.DecodeString(challenge)
+ if len(r.URL.RawQuery)>8192||q.Get("client_id")!=oauthClientID||q.Get("redirect_uri")!=oauthRedirect||q.Get("response_type")!="code"||q.Get("code_challenge_method")!="S256"||e!=nil||len(decoded)!=32||len(challenge)!=43||!validResource(q.Get("resource"))||!validScope(q.Get("scope"))||len(q.Get("state"))==0||len(q.Get("state"))>1024{
+ oauthError(w,400,"invalid_request");return
+ }
+ txn,browser:=randomToken(),randomToken()
+ o.mu.Lock();o.prune(now)
+ if len(o.pending)>=128{o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
+ o.pending[tokenHash(txn)]=oauthGrant{expires:now.Add(5*time.Minute),state:q.Get("state"),challenge:challenge,browser:tokenHash(browser)}
+ o.mu.Unlock()
+ http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:browser,Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:300})
+ w.Header().Set("Content-Type","text/html; charset=utf-8");_=approvePage.Execute(w,txn)
+ case "POST":
+ r.Body=http.MaxBytesReader(w,r.Body,8192)
+ if e:=r.ParseForm();e!=nil{oauthError(w,400,"invalid_request");return}
+ cookie,e:=r.Cookie("oauth_browser");if e!=nil{oauthError(w,400,"invalid_request");return}
+ txn:=tokenHash(r.PostForm.Get("transaction"))
+ o.mu.Lock();o.prune(now)
+ p,ok:=o.pending[txn]
+ if !ok||!constantMatch(p.browser,tokenHash(cookie.Value)){o.mu.Unlock();oauthError(w,400,"invalid_request");return}
+ delete(o.pending,txn)
+ if o.failures>=10&&now.Before(o.failUntil){o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
+ if !constantMatch(r.PostForm.Get("approval"),o.approvalSecret){
+ if o.failures==0{o.failUntil=now.Add(time.Minute)}
+ o.failures++;o.mu.Unlock()
+ http.Error(w,"Approval secret incorrect. Restart the connector authorization flow.",403);return
+ }
+ if len(o.codes)>=128{o.mu.Unlock();oauthError(w,429,"temporarily_unavailable");return}
+ code:=randomToken();p.expires=now.Add(2*time.Minute);p.browser="";o.codes[tokenHash(code)]=p
+ o.mu.Unlock()
+ http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:"",Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:-1})
+ dest,_:=url.Parse(oauthRedirect);q:=dest.Query();q.Set("code",code);q.Set("state",p.state);dest.RawQuery=q.Encode()
+ http.Redirect(w,r,dest.String(),http.StatusSeeOther)
+ default:w.WriteHeader(405)
+ }
+}
+func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
+ if r.Method!="POST"{w.WriteHeader(405);return}
+ r.Body=http.MaxBytesReader(w,r.Body,16384)
+ if e:=r.ParseForm();e!=nil{oauthError(w,400,"invalid_request");return}
+ q:=r.PostForm
+ if !constantMatch(q.Get("client_id"),oauthClientID)||!constantMatch(q.Get("client_secret"),o.clientSecret){oauthError(w,401,"invalid_client");return}
+ if !validResource(q.Get("resource")){oauthError(w,400,"invalid_target");return}
+ if !validScope(q.Get("scope")){oauthError(w,400,"invalid_scope");return}
+ now:=time.Now()
+ o.mu.Lock();defer o.mu.Unlock();o.prune(now)
+ if len(o.access)>=256||len(o.refresh)>=256{oauthError(w,503,"temporarily_unavailable");return}
+ switch q.Get("grant_type"){
+ case "authorization_code":
+ key:=tokenHash(q.Get("code"));p,ok:=o.codes[key]
+ verifier:=q.Get("code_verifier");sum:=sha256.Sum256([]byte(verifier))
+ if !ok||q.Get("redirect_uri")!=oauthRedirect||!validPKCE(verifier)||!constantMatch(base64.RawURLEncoding.EncodeToString(sum[:]),p.challenge){oauthError(w,400,"invalid_grant");return}
+ delete(o.codes,key)
+ case "refresh_token":
+ key:=tokenHash(q.Get("refresh_token"))
+ if _,ok:=o.refresh[key];!ok{oauthError(w,400,"invalid_grant");return}
+ delete(o.refresh,key)
+ default:oauthError(w,400,"unsupported_grant_type");return
+ }
+ access,refresh:=randomToken(),randomToken()
+ o.access[tokenHash(access)]=now.Add(time.Hour)
+ o.refresh[tokenHash(refresh)]=now.Add(7*24*time.Hour)
+ oauthJSON(w,200,map[string]any{"access_token":access,"token_type":"Bearer","expires_in":3600,"refresh_token":refresh,"scope":oauthScope})
 }

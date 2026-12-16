@@ -265,13 +265,23 @@ func oauthCallback(w http.ResponseWriter,r *http.Request,redirect,state,code,pro
 }
 func validResource(s string)bool{return s==""||s==oauthResource}
 func validScope(s string)bool{return s==""||strings.TrimSpace(s)==oauthScope}
-var approvePage=template.Must(template.New("approve").Parse("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Roblox Studio</title><main><h1>Authorize ChatGPT</h1><p>This grants the connected client access to read and change your open Roblox Studio project. Only approve if you initiated this connection.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.}}\"><label>OAuth approval secret <input type=\"password\" name=\"approval\" required autocomplete=\"off\"></label> <button type=\"submit\" name=\"decision\" value=\"allow\">Authorize</button> <button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Cancel</button></form><p>Close this page to cancel.</p></main></html>"))
+var approvePage=template.Must(template.New("approve").Parse("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Roblox Studio Relay · Authorization</title><style>\n:root{color-scheme:dark;font-family:system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;background:#0a1016;color:#ecf3f5}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 50% 0%,#12302f 0,transparent 58%),#0a1016}main{width:min(100%,440px);background:#131d25;border:1px solid #2b3a43;border-radius:22px;padding:32px;box-shadow:0 24px 80px #0006}header{display:flex;align-items:center;gap:12px;margin-bottom:28px}.logo{width:48px;height:48px;display:grid;place-items:center;border-radius:14px;background:#173b38;color:#62e6c7;font-size:25px;font-weight:700}.brand{font-size:15px;font-weight:650}.small{font-size:12px;color:#9aadb8;margin-top:3px}h1{font-size:26px;line-height:1.2;letter-spacing:-.6px;margin:0 0 12px}p{color:#b4c2cc;font-size:14px;line-height:1.6;margin:0 0 18px}.permissions{background:#0e171e;border:1px solid #25343e;border-radius:12px;padding:16px;margin:20px 0}.permissions strong{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:#a8b9c3}.permissions ul{list-style:none;padding:0;margin:10px 0 0}.permissions li{font-size:14px;line-height:1.5;margin:7px 0}.permissions li:before{content:\"✓\";color:#62e6c7;margin-right:9px}label{display:block;font-size:13px;font-weight:600;margin-bottom:8px}input[type=password]{width:100%;border:1px solid #42545f;background:#0a1219;color:#fff;border-radius:10px;padding:13px;font:inherit;outline:none}input:focus{border-color:#62e6c7;box-shadow:0 0 0 3px #62e6c722}.actions{display:grid;gap:8px;margin-top:20px}button{cursor:pointer;border-radius:10px;padding:13px;font:inherit;font-weight:650;border:1px solid transparent}.primary{background:#62e6c7;color:#071b18}.primary:hover{background:#91f2dc}.secondary{background:transparent;color:#b4c2cc;border-color:#34444f}.secondary:hover{background:#1c2932}footer{text-align:center;font-size:12px;color:#8296a3;margin-top:23px;line-height:1.6}.notice{padding:13px;border:1px solid #705345;background:#30231f;color:#ffd0b9;border-radius:10px;font-size:14px;margin:16px 0}@media(max-width:480px){main{padding:24px}body{padding:14px}}\n</style></head><body><main><header><div class=\"logo\" aria-hidden=\"true\">↗</div><div><div class=\"brand\">Roblox Studio Relay</div><div class=\"small\">Private OAuth connection</div></div></header>{{if .Error}}<h1>Start a new connection</h1><div class=\"notice\" role=\"alert\">{{.Error}}</div><p>Return to ChatGPT and select Connect again to open a fresh authorization session.</p>{{else}}<h1>Connect to ChatGPT</h1><p>Authorize ChatGPT to access your running Roblox Studio session.</p><div class=\"permissions\"><strong>Requested access</strong><ul><li>Read your open project and its contents</li><li>Run Studio tools and make project changes</li></ul></div><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"transaction\" value=\"{{.Transaction}}\"><label for=\"approval\">Private approval secret</label><input id=\"approval\" type=\"password\" name=\"approval\" required autocomplete=\"off\" placeholder=\"Enter your approval secret\"><div class=\"actions\"><button class=\"primary\" type=\"submit\" name=\"decision\" value=\"allow\">Authorize connection</button><button class=\"secondary\" type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Cancel</button></div></form>{{end}}<footer>Only approve a connection you initiated.<br>Your approval secret stays on this relay.</footer></main></body></html>"))
+type approvalView struct { Transaction, Error string }
+func renderApproval(w http.ResponseWriter,status int,view approvalView){
+ w.Header().Set("Content-Type","text/html; charset=utf-8")
+ w.WriteHeader(status)
+ if e:=approvePage.Execute(w,view);e!=nil{log.Print("OAuth approval template rendering failed")}
+}
+func expiredApproval(w http.ResponseWriter,reason string){
+ log.Printf("OAuth approval session invalid: %s",reason)
+ renderApproval(w,400,approvalView{Error:"This authorization session has expired or was already submitted."})
+}
 func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  log.Printf("OAuth authorize: %s",r.Method)
  w.Header().Set("Cache-Control","no-store")
  w.Header().Set("Referrer-Policy","no-referrer")
  w.Header().Set("X-Frame-Options","DENY")
- w.Header().Set("Content-Security-Policy","default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+ w.Header().Set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'")
  w.Header().Set("X-Content-Type-Options","nosniff")
  now:=time.Now()
  switch r.Method{
@@ -294,15 +304,15 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  o.pending[tokenHash(txn)]=oauthGrant{expires:now.Add(5*time.Minute),state:state,challenge:challenge,browser:tokenHash(browser),redirect:redirect}
  o.mu.Unlock()
  http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:browser,Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:300})
- w.Header().Set("Content-Type","text/html; charset=utf-8");_=approvePage.Execute(w,txn)
+ renderApproval(w,200,approvalView{Transaction:txn})
  case "POST":
  r.Body=http.MaxBytesReader(w,r.Body,8192)
  if e:=r.ParseForm();e!=nil{oauthError(w,400,"invalid_request");return}
- cookie,e:=r.Cookie("oauth_browser");if e!=nil{oauthError(w,400,"invalid_request");return}
+ cookie,e:=r.Cookie("oauth_browser");if e!=nil{expiredApproval(w,"missing browser cookie");return}
  txn:=tokenHash(r.PostForm.Get("transaction"))
  o.mu.Lock();o.prune(now)
  p,ok:=o.pending[txn]
- if !ok||!constantMatch(p.browser,tokenHash(cookie.Value)){o.mu.Unlock();oauthError(w,400,"invalid_request");return}
+ if !ok||!constantMatch(p.browser,tokenHash(cookie.Value)){o.mu.Unlock();expiredApproval(w,"expired, consumed or browser mismatch");return}
  delete(o.pending,txn)
  if r.PostForm.Get("decision")=="deny"{o.mu.Unlock();oauthCallback(w,r,p.redirect,p.state,"","access_denied");return}
  if o.failures>=10&&now.Before(o.failUntil){o.mu.Unlock();oauthCallback(w,r,p.redirect,p.state,"","temporarily_unavailable");return}
@@ -315,7 +325,7 @@ func(o *oauthState) authorize(w http.ResponseWriter,r *http.Request){
  code:=randomToken();p.expires=now.Add(2*time.Minute);p.browser="";o.codes[tokenHash(code)]=p
  o.mu.Unlock()
  http.SetCookie(w,&http.Cookie{Name:"oauth_browser",Value:"",Path:"/oauth/authorize",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:-1})
- log.Print("OAuth approval granted; redirecting to client")
+ log.Printf("OAuth approval granted; redirecting to registered callback %s",p.redirect)
  oauthCallback(w,r,p.redirect,p.state,code,"")
  default:w.WriteHeader(405)
  }

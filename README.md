@@ -18,3 +18,13 @@ go run . agent
 ```
 Alternatively compile the updated source with `go build -o roblox-relay.exe .` and run `.\\roblox-relay.exe agent`. The agent polls over outbound HTTPS, claims each job before sending it to the local /mcp endpoint, and streams response chunks back. The server does not automatically retry tool calls after handoff. GET streams are capped at eight out of 32 active jobs; idle heartbeats time out after 30 seconds. For a remote MCP client, configure /mcp as the Streamable HTTP endpoint and MCP_TOKEN as the bearer token. For Codex, use bearer_token_env_var = "MCP_TOKEN" in its MCP server configuration. This relay is not an OAuth server and cannot bypass ChatGPT custom MCP plan restrictions.
 Free Render services may sleep or restart. Disconnect the agent when not in use. Never expose the local unauthenticated MCP port to the internet. Only use with trusted clients.
+## Persistent OAuth tokens
+
+Set the server-only `OAUTH_DATABASE_URL` environment variable to a PostgreSQL connection URL for the dedicated `roblox_relay_oauth` login role, using TLS `sslmode=verify-full` (use `sslrootcert=system` for a pooler with a publicly trusted certificate). A Supabase shared session pooler uses port 5432 and the role name suffixed with the project ref. Never put a database password in Git.
+
+Apply `deploy/oauth_store.sql` as a database administrator once, provision a random password for the dedicated role separately, and leave the `relay_oauth` schema out of the Data API exposed schemas. The table holds SHA-256 token digests, token kinds and expiration timestamps, not bearer tokens in plaintext. Refresh rotation is transactional. Database-backed authorization fails closed if the database is unavailable. The relay uses up to three open connections and retains at most one idle connection.
+
+The existing OAuth client ID, secrets, callbacks, and MCP URL stay the same. Reconnect clients once after migrating from the in-memory version; already-issued in-memory tokens cannot be imported. The five-minute approval requests and two-minute authorization codes remain transient. Existing access (one hour) and refresh (seven days with rotation) lifetimes are unchanged. If `OAUTH_DATABASE_URL` is unset, the relay retains its original in-memory behavior.
+
+Run `go test -race ./...` for the local flow. Set `OAUTH_TEST_DATABASE_URL` to a separate test database with the schema installed to test both callbacks, token persistence across new relay instances, atomic rotation, expiration, and failure handling. Never run the expired-token fixture against a production token store.
+

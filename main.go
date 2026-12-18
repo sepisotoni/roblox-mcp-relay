@@ -183,6 +183,7 @@ type oauthGrant struct {
 type oauthState struct {
  mu sync.Mutex
  clientSecret, approvalSecret string
+ tokenStore *oauthTokenStore
  pending, codes map[string]oauthGrant
  access, refresh map[string]time.Time
  failUntil time.Time
@@ -211,6 +212,12 @@ func configureOAuth(mux *http.ServeMux,agent,legacy string)*oauthState{
  if client==""{client=approval}
  if approval==""{approval=client}
  o:=&oauthState{clientSecret:client,approvalSecret:approval,pending:make(map[string]oauthGrant),codes:make(map[string]oauthGrant),access:make(map[string]time.Time),refresh:make(map[string]time.Time)}
+ if dsn:=os.Getenv("OAUTH_DATABASE_URL");dsn!="" {
+ store,err:=openOAuthTokenStore(dsn)
+ if err!=nil {log.Fatal(err)}
+ o.tokenStore=store
+ log.Print("OAuth persistent token storage enabled")
+ }
  metadata:=func(w http.ResponseWriter,r *http.Request){
  log.Printf("OAuth resource metadata: %s",r.Method)
  if r.Method!="GET"&&r.Method!="HEAD"{w.WriteHeader(405);return}
@@ -245,8 +252,17 @@ func(o *oauthState) authorized(w http.ResponseWriter,r *http.Request)bool{
  if strings.HasPrefix(header,"Bearer "){
  raw:=strings.TrimPrefix(header,"Bearer ")
  if len(raw)==64{
- o.mu.Lock();until,ok:=o.access[tokenHash(raw)];o.mu.Unlock()
- if ok&&time.Now().Before(until){log.Printf("MCP OAuth accepted: %s",r.Method);return true}
+ key:=tokenHash(raw)
+ var valid bool
+ if o.tokenStore!=nil {
+ var err error
+ valid,err=o.tokenStore.validAccess(r.Context(),key,time.Now())
+ if err!=nil{oauthError(w,503,"temporarily_unavailable");return false}
+ }else{
+ o.mu.Lock();until,ok:=o.access[key];o.mu.Unlock()
+ valid=ok&&time.Now().Before(until)
+ }
+ if valid{log.Printf("MCP OAuth accepted: %s",r.Method);return true}
  }}
  log.Printf("MCP OAuth denied: %s bearer_present=%t",r.Method,header!="")
  challenge:="Bearer resource_metadata=\""+oauthIssuer+metadataPath+"\", scope=\""+oauthScope+"\""
@@ -356,21 +372,31 @@ func(o *oauthState) token(w http.ResponseWriter,r *http.Request){
  now:=time.Now()
  o.mu.Lock();defer o.mu.Unlock();o.prune(now)
  if len(o.access)>=256||len(o.refresh)>=256{oauthError(w,503,"temporarily_unavailable");return}
+ var codeKey,oldRefresh string
  switch q.Get("grant_type"){
  case "authorization_code":
  key:=tokenHash(q.Get("code"));p,ok:=o.codes[key]
  verifier:=q.Get("code_verifier");sum:=sha256.Sum256([]byte(verifier))
  if !ok||q.Get("redirect_uri")!=p.redirect||!validPKCE(verifier)||!constantMatch(base64.RawURLEncoding.EncodeToString(sum[:]),p.challenge){oauthError(w,400,"invalid_grant");return}
- delete(o.codes,key)
+ codeKey=key
  case "refresh_token":
- key:=tokenHash(q.Get("refresh_token"))
- if _,ok:=o.refresh[key];!ok{oauthError(w,400,"invalid_grant");return}
- delete(o.refresh,key)
+ oldRefresh=tokenHash(q.Get("refresh_token"))
+ if o.tokenStore==nil {
+ if _,ok:=o.refresh[oldRefresh];!ok{oauthError(w,400,"invalid_grant");return}
+ }
  default:oauthError(w,400,"unsupported_grant_type");return
  }
  access,refresh:=randomToken(),randomToken()
+ if o.tokenStore!=nil{
+ err:=o.tokenStore.issue(r.Context(),oldRefresh,tokenHash(access),tokenHash(refresh),now)
+ if errors.Is(err,errInvalidRefresh){oauthError(w,400,"invalid_grant");return}
+ if err!=nil{oauthError(w,503,"temporarily_unavailable");return}
+ }else{
+ delete(o.refresh,oldRefresh)
  o.access[tokenHash(access)]=now.Add(time.Hour)
  o.refresh[tokenHash(refresh)]=now.Add(7*24*time.Hour)
+ }
+ if codeKey!=""{delete(o.codes,codeKey)}
  log.Print("OAuth token issued")
  oauthJSON(w,200,map[string]any{"access_token":access,"token_type":"Bearer","expires_in":3600,"refresh_token":refresh,"scope":oauthScope})
 }

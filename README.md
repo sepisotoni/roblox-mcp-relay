@@ -20,7 +20,7 @@ Alternatively compile the updated source with `go build -o roblox-relay.exe .` a
 Free Render services may sleep or restart. Disconnect the agent when not in use. Never expose the local unauthenticated MCP port to the internet. Only use with trusted clients.
 ## Persistent OAuth tokens
 
-Set the server-only `OAUTH_DATABASE_URL` environment variable to a PostgreSQL connection URL for the dedicated `roblox_relay_oauth` login role, using TLS `sslmode=verify-full` (use `sslrootcert=system` for a pooler with a publicly trusted certificate). A Supabase shared session pooler uses port 5432 and the role name suffixed with the project ref. Never put a database password in Git.
+Set the server-only `OAUTH_DATABASE_URL` environment variable to a PostgreSQL connection URL for the dedicated `roblox_relay_oauth` login role, using TLS `sslmode=verify-full` (for Supabase, use `sslrootcert=deploy/supabase-root-2021.crt` from the repository root). A Supabase shared session pooler uses port 5432 and the role name suffixed with the project ref. Never put a database password in Git.
 
 Apply `deploy/oauth_store.sql` as a database administrator once, provision a random password for the dedicated role separately, and leave the `relay_oauth` schema out of the Data API exposed schemas. The table holds SHA-256 token digests, token kinds and expiration timestamps, not bearer tokens in plaintext. Refresh rotation is transactional. Database-backed authorization fails closed if the database is unavailable. The relay uses up to three open connections and retains at most one idle connection.
 
@@ -28,3 +28,5 @@ The existing OAuth client ID, secrets, callbacks, and MCP URL stay the same. Rec
 
 Run `go test -race ./...` for the local flow. Set `OAUTH_TEST_DATABASE_URL` to a separate test database with the schema installed to test both callbacks, token persistence across new relay instances, atomic rotation, expiration, and failure handling. Never run the expired-token fixture against a production token store.
 
+
+The bundled [Supabase production root CA](https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt) is a public certificate, not a private key. Its SHA-256 fingerprint is `80:70:25:AD:50:D4:ED:21:9D:2C:9C:7D:29:9C:00:4F:82:4E:B0:0C:F7:F6:5A:FE:F6:07:D0:7B:72:E6:CA:FA`.

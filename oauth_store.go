@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 var errInvalidRefresh = errors.New("invalid refresh token")
@@ -33,9 +37,36 @@ func openOAuthTokenStore(dsn string) (*oauthTokenStore, error) {
 	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM relay_oauth.tokens LIMIT 1)").Scan(&exists)
 	if err != nil {
 		db.Close()
-		return nil, errors.New("OAuth database connection or schema check failed")
+		return nil, fmt.Errorf("OAuth database startup failed: %s", oauthDBFailure(err))
 	}
 	return &oauthTokenStore{db: db}, nil
+}
+
+// Only report allowlisted diagnostics. Driver errors can include configuration details.
+func oauthDBFailure(err error) string {
+	var pg *pq.Error
+	var cert *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var dns *net.DNSError
+	var op *net.OpError
+	switch {
+	case errors.As(err, &pg):
+		if pg.Code == "XX000" && (pg.Message == "Tenant or user not found" || pg.Message == "tenant or user not found") {
+			return "pooler could not match the project or role"
+		}
+		return "PostgreSQL SQLSTATE " + string(pg.Code)
+	case errors.As(err, &cert), errors.As(err, &authority), errors.As(err, &hostname):
+		return "TLS certificate verification failed"
+	case errors.As(err, &dns):
+		return "database host lookup failed"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "database connection timed out"
+	case errors.As(err, &op):
+		return "database network connection failed"
+	default:
+		return fmt.Sprintf("database driver error (%T)", err)
+	}
 }
 
 func (s *oauthTokenStore) validAccess(ctx context.Context, key string, now time.Time) (bool, error) {
